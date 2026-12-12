@@ -4,6 +4,8 @@
     frames_per_revolution: 2
 
     # Extrínsecos calibrados: base_link -> velodyne (radianos)
+    # Desativar publish_static_tf quando o URDF global do ATLASCAR2 já publicar /tf_static
+    publish_static_tf: true
     tf_parent_frame: "base_link"
     tf_child_frame: "velodyne"
     tf_x: 1.52

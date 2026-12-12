@@ -1,12 +1,16 @@
+# Imagem Docker — Grupo 01 (Perceção LiDAR 3D Velodyne VLP-16, ROS 2 Jazzy)
+# Quando a imagem base dos docentes estiver publicada, basta trocar o BASE_IMAGE:
+#   docker compose build --build-arg BASE_IMAGE=<imagem-base-do-repositorio-comum>
 ARG BASE_IMAGE=ros:jazzy-ros-base
 FROM ${BASE_IMAGE}
 
 SHELL ["/bin/bash", "-c"]
 
-# Instala o driver do Velodyne, ferramentas MCAP/Foxglove e dependências Python
+# Instala o driver do Velodyne, ferramentas MCAP/Foxglove/RViz2 e dependências Python
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ros-jazzy-rosbag2-storage-mcap \
         ros-jazzy-foxglove-bridge \
+        ros-jazzy-rviz2 \
         ros-jazzy-velodyne \
         python3-numpy \
         python3-pip \

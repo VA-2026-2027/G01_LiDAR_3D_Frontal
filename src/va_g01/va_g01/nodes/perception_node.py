@@ -1,18 +1,18 @@
-"""Nó principal de perceção LiDAR 3D do Grupo 01 (Velodyne VLP-16 / ATLASCAR2).
+"""Nó de processamento LiDAR 3D do Grupo 01 (Velodyne VLP-16 / ATLASCAR2).
+
+Responsável apenas por processamento geométrico e publicação de dados estruturados
+(separado da visualização, que é assegurada por `visualization_node`).
 
 Subscreve:
-  input_topic (/velodyne_points)  sensor_msgs/PointCloud2   nuvem bruta no referencial velodyne
+  input_topic (/velodyne_points)  sensor_msgs/PointCloud2   nuvem bruta (velodyne)
 
 Publica (nomes relativos ao namespace, p. ex. /g01/...):
-  cena_percecao       visualization_msgs/MarkerArray   vista integrada: margens + obstáculos
-  estado              std_msgs/String                  estado da via e distância ao obstáculo na faixa
-  limites_estrada     visualization_msgs/MarkerArray   margens esquerda/direita e eixo central
-  caixas_obstaculos   visualization_msgs/MarkerArray   OBBs 3D dos obstáculos com nível de ameaça
-  estrada             sensor_msgs/PointCloud2          pontos segmentados como pavimento (base_link)
-  obstaculos          sensor_msgs/PointCloud2          pontos não-estrada na ROI (base_link)
-  velodyne_completo   sensor_msgs/PointCloud2          volta completa agregada (velodyne)
-  estacionamento      visualization_msgs/MarkerArray   (opcional, quando enable_parking=true)
-  /tf_static          tf2_msgs/TFMessage               transformação estática base_link -> velodyne
+  percecao_dados      std_msgs/String          JSON estruturado (estrada, obstáculos, estado)
+  estado              std_msgs/String          resumo textual do estado da via
+  estrada             sensor_msgs/PointCloud2  pontos segmentados como pavimento (base_link)
+  obstaculos          sensor_msgs/PointCloud2  pontos não-estrada na ROI (base_link)
+  velodyne_completo   sensor_msgs/PointCloud2  volta completa agregada (velodyne)
+  /tf_static          tf2_msgs/TFMessage       base_link -> velodyne (se publish_static_tf=true)
 """
 
 import numpy as np
@@ -23,7 +23,6 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header, String
-from visualization_msgs.msg import MarkerArray
 
 from va_g01.core.ground import GroundSegmenter
 from va_g01.core.obstacles import ObstacleDetector
@@ -34,12 +33,9 @@ from va_g01.core.road_boundaries import (
     fuse_obstacles_with_boundaries,
 )
 from va_g01.ros_utils.converter import (
-    boundaries_to_marker_array,
-    boxes_to_marker_array,
     o3d_to_pc2,
-    parking_to_marker_array,
     pc2_to_numpy,
-    scene_to_marker_array,
+    perception_to_json,
 )
 from va_g01.ros_utils.tf_publisher import publish_static_tf
 
@@ -57,6 +53,7 @@ class PerceptionNode(Node):
                 # Geral e TF (base_link -> velodyne, calibrados para o ATLASCAR2)
                 ("input_topic", "/velodyne_points"),
                 ("frames_per_revolution", 2),
+                ("publish_static_tf", True),
                 ("tf_parent_frame", "base_link"),
                 ("tf_child_frame", "velodyne"),
                 ("tf_x", 1.52),
@@ -127,18 +124,20 @@ class PerceptionNode(Node):
         self.frames_per_rev = max(1, int(self.p("frames_per_revolution")))
         self._cloud_buffer = []
 
-        # 1. Publicar TF estático
-        self._tf_broadcaster = publish_static_tf(
-            self,
-            self.base_frame,
-            self.p("tf_child_frame"),
-            self.p("tf_x"),
-            self.p("tf_y"),
-            self.p("tf_z"),
-            self.p("tf_roll"),
-            self.p("tf_pitch"),
-            self.p("tf_yaw"),
-        )
+        # 1. Publicar TF estático (desativável quando o URDF global está ativo)
+        self._tf_broadcaster = None
+        if bool(self.p("publish_static_tf")):
+            self._tf_broadcaster = publish_static_tf(
+                self,
+                self.base_frame,
+                self.p("tf_child_frame"),
+                self.p("tf_x"),
+                self.p("tf_y"),
+                self.p("tf_z"),
+                self.p("tf_roll"),
+                self.p("tf_pitch"),
+                self.p("tf_yaw"),
+            )
 
         # 2. Instanciar módulos core
         roi = (
@@ -214,34 +213,24 @@ class PerceptionNode(Node):
                 require_flanking_obstacle=bool(self.p("parking_require_flank")),
                 confirm_frames=int(self.p("parking_confirm_frames")),
             )
-            self.pub_parking = self.create_publisher(
-                MarkerArray, "estacionamento", latched_qos
-            )
 
-        # 3. Subscrição e publicações
+        # 3. Subscrição e publicações de dados processados
         input_topic = self.p("input_topic")
         self.sub = self.create_subscription(
             PointCloud2, input_topic, self._on_cloud, 10
         )
+        self.pub_data = self.create_publisher(String, "percecao_dados", latched_qos)
+        self.pub_state = self.create_publisher(String, "estado", latched_qos)
         self.pub_road = self.create_publisher(PointCloud2, "estrada", latched_qos)
         self.pub_obs = self.create_publisher(PointCloud2, "obstaculos", latched_qos)
-        self.pub_boxes = self.create_publisher(
-            MarkerArray, "caixas_obstaculos", latched_qos
-        )
         self.pub_full = self.create_publisher(
             PointCloud2, "velodyne_completo", latched_qos
-        )
-        self.pub_state = self.create_publisher(String, "estado", latched_qos)
-        self.pub_boundaries = self.create_publisher(
-            MarkerArray, "limites_estrada", latched_qos
-        )
-        self.pub_scene = self.create_publisher(
-            MarkerArray, "cena_percecao", latched_qos
         )
 
         self.get_logger().info(
             f"va_g01 perception_node pronto (input={input_topic}, "
-            f"frames_per_revolution={self.frames_per_rev})."
+            f"frames_per_revolution={self.frames_per_rev}, "
+            f"publish_static_tf={bool(self.p('publish_static_tf'))})."
         )
 
     def p(self, name):
@@ -288,20 +277,21 @@ class PerceptionNode(Node):
         if spots:
             state_msg += f" | ESTACIONAMENTO ({len(spots)})"
 
+        payload = perception_to_json(
+            boxes=boxes,
+            boundaries=bounds,
+            spots=spots,
+            closest_lane_obs=closest_lane_obs,
+            status_text=state_msg,
+            stamp=stamp,
+            frame_id=self.base_frame,
+            enable_parking=self.enable_parking,
+        )
+
+        self.pub_data.publish(String(data=payload))
+        self.pub_state.publish(String(data=state_msg))
         self.pub_road.publish(o3d_to_pc2(road_pcd, stamp, self.base_frame))
         self.pub_obs.publish(o3d_to_pc2(non_road_pcd, stamp, self.base_frame))
-        self.pub_boxes.publish(boxes_to_marker_array(boxes, stamp, self.base_frame))
-        self.pub_state.publish(String(data=state_msg))
-        self.pub_boundaries.publish(
-            boundaries_to_marker_array(bounds, stamp, self.base_frame)
-        )
-        self.pub_scene.publish(
-            scene_to_marker_array(boxes, bounds, stamp, self.base_frame)
-        )
-        if self.enable_parking:
-            self.pub_parking.publish(
-                parking_to_marker_array(spots, stamp, self.base_frame)
-            )
 
 
 def main():
@@ -313,8 +303,7 @@ def main():
         pass
     finally:
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

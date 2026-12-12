@@ -1,7 +1,10 @@
-"""Testes unitários aos módulos core de perceção (correm com pytest sem ROS)."""
+"""Testes unitários ao pipeline core de perceção e serialização."""
+
+import json
 
 import numpy as np
 import open3d as o3d
+import pytest
 
 from va_g01.core.ground import GroundSegmenter
 from va_g01.core.obstacles import ObstacleBox, ObstacleDetector
@@ -139,3 +142,56 @@ def test_fusion_ignored_when_missing_coeffs():
         raw_right_pts=empty,
     )
     assert fuse_obstacles_with_boundaries([], bounds) is None
+
+
+def test_json_to_marker_arrays_round_trip():
+    pytest.importorskip("visualization_msgs")
+    from va_g01.ros_utils.converter import (
+        json_to_marker_arrays,
+        perception_to_json,
+    )
+
+    box = ObstacleBox(
+        id=0,
+        center=np.array([6.0, 0.1, 0.5]),
+        extent=np.array([0.6, 0.6, 1.0]),
+        rotation=np.eye(3),
+        num_points=20,
+        distance=6.0,
+        footprint=0.36,
+        aspect_ratio=1.6,
+        threat="high",
+        yaw=0.0,
+        longitudinal=False,
+    )
+    line = np.array([[2.0, 2.0, 0.0], [10.0, 2.0, 0.0]])
+    bounds = RoadBoundaries(
+        left_points=line,
+        right_points=line * np.array([1.0, -1.0, 1.0]),
+        center_points=line * np.array([1.0, 0.0, 1.0]),
+        raw_left_pts=line,
+        raw_right_pts=line * np.array([1.0, -1.0, 1.0]),
+        state=STATE_OK,
+        status_text="ESTRADA_OK | largura=4.0m",
+        road_width=4.0,
+    )
+
+    payload = perception_to_json(
+        boxes=[box],
+        boundaries=bounds,
+        spots=[],
+        closest_lane_obs=6.0,
+        status_text="ESTRADA_OK | largura=4.0m | OBST. VIA 6.0m",
+        stamp={"sec": 100, "nanosec": 500},
+        frame_id="base_link",
+        enable_parking=False,
+    )
+    parsed = json.loads(payload)
+    assert parsed["closest_lane_obstacle_m"] == 6.0
+    assert len(parsed["obstacles"]) == 1
+
+    boxes_arr, bounds_arr, scene_arr, parking_arr = json_to_marker_arrays(payload)
+    assert parking_arr is None
+    assert len(boxes_arr.markers) == 2  # DELETEALL + 1 obstacle
+    assert len(bounds_arr.markers) == 5  # DELETEALL + left/right/center + raw
+    assert len(scene_arr.markers) == 6  # DELETEALL + 4 road + 1 obstacle
