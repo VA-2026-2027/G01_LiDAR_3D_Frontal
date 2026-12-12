@@ -1,53 +1,63 @@
+# Docker Compose adaptado para Windows (Docker Desktop + PowerShell / WSL 2).
+# Usa rede bridge interna do Compose (descoberta ROS 2 entre contentores)
+# e expõe a porta 8765 do Foxglove diretamente em localhost no Windows.
+# Nota: para aquisição ao vivo com o Velodyne no ATLASCAR2, usar Linux com compose.yaml.
+
 x-ros: &ros
-  build:
-    image: va/grupo1-velodyne:latest
-  network_mode: host
-  ipc: host
+  build: .
+  image: va/${GRUPO:-g01}:latest
   stop_signal: SIGINT
   environment:
-    ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-42}
-    RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+    - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
   volumes:
     - ./data:/data
 
 services:
-  # 1. Nó de Aquisição (Lê UDP e publica /velodyne_packets)
-  #----------- SUBSTITUIR PELO IP DO VELODYNE -----------#
-  driver:
-    <<: *ros
-    command: >
-      ros2 run velodyne_driver velodyne_driver_node --ros-args
-      -p frame_id:=velodyne
-      -p device_ip:=192.168.1.201
-      -p port:=2368
-      
-  # 2. Nó de Conversão (Converte pacotes para /velodyne_points)
+  # ================================================================= FONTES (OFF-LINE)
   pointcloud:
     <<: *ros
+    profiles: [replay]
     command: >
-      ros2 run velodyne_pointcloud velodyne_transform_node
+      ros2 run velodyne_pointcloud velodyne_transform_node --ros-args
+      -p model:=VLP16
+      -p calibration:=/opt/ros/jazzy/share/velodyne_pointcloud/params/VLP16db.yaml
 
-  # 3. Gravador de MCAP (Só arranca quando chamado com --profile gravar)
+  reproduzir:
+    <<: *ros
+    profiles: [replay]
+    stdin_open: true
+    tty: true
+    command: >
+      ros2 bag play /data/${BAG:-g01_resultados_20261127_131300} --loop
+      --start-offset ${OFFSET:-0.0}
+      --rate ${RATE:-1.0}
+      --topics ${TOPICOS:-/velodyne_packets /tf /tf_static}
+
+  # ================================================================= PROCESSAMENTO
+  percecao:
+    <<: *ros
+    profiles: [percecao]
+    volumes:
+      - ./data:/data
+      - ./src/va_g01/config:/config_pkg:ro
+    command: >
+      ros2 launch va_g01 perception.launch.py
+      namespace:=${GRUPO:-g01}
+      params_file:=/config_pkg/params.yaml
+
+  # ================================================================= FERRAMENTAS
   gravador:
     <<: *ros
     profiles: [gravar]
     command: >
       bash -c 'exec ros2 bag record -s mcap
-      -o /data/g01_velodyne_$$(date +%Y%m%d_%H%M%S)_teste
-      /velodyne_packets /tf /tf_static'
+      -o /data/${GRUPO:-g01}_resultados_$$(date +%Y%m%d_%H%M%S)
+      -e "(/velodyne_packets|/tf|/tf_static|/${GRUPO:-g01}/.*|.*(odom|imu|gps|fix|navsat|cmd_vel|twist|speed|can))"'
 
-  rviz:
+  foxglove:
     <<: *ros
-    profiles: [rviz]
-    devices:
-      - /dev/dri:/dev/dri
-    environment:
-      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-42}
-      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
-      DISPLAY: ${DISPLAY:-:0}
-      QT_X11_NO_MITSHM: 1
-    volumes:
-      - /tmp/.X11-unix:/tmp/.X11-unix:rw
-      - ./data:/data
-      - ./config:/config
-    command: rviz2 -d /config/v1.rviz
+    profiles: [foxglove]
+    ports:
+      - "8765:8765"
+    command: ros2 launch foxglove_bridge foxglove_bridge_launch.xml port:=8765

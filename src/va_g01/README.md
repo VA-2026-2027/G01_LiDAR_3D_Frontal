@@ -1,49 +1,69 @@
 # va_g01
-*Versão 2 do package de processamento de dados do Lidar 3D (Velodyne)*
 
-Meter offset no replay do bag: (começar aos 45s)
-```
-OFFSET=45 RATE=0.5 BAG=g01_resultados_20261127_131300 docker compose --profile replay --profile v2 --profile foxglove up
-```
+Pacote ROS 2 Jazzy de perceção LiDAR 3D (Velodyne VLP-16) desenvolvido pelo Grupo 01 para o **ATLASCAR2**.
 
-Controlar a reprodução do bag:
-```
-docker compose attach reproduzir
+## Execução Rápida
+
+Com `ros2 launch` (carrega automaticamente `config/params.yaml` e o namespace `/g01`):
+```bash
+ros2 launch va_g01 perception.launch.py
 ```
 
-
-## Estrutura de ficheiros do package
-
+Com argumentos personalizados:
+```bash
+ros2 launch va_g01 perception.launch.py namespace:=g01 params_file:=/caminho/para/params.yaml
 ```
+
+Via Docker Compose (na raiz do repositório):
+```bash
+# Apenas o nó de perceção (subscreve /velodyne_points na rede ROS 2)
+docker compose --profile percecao up
+
+# Replay de um bag gravado + perceção + Foxglove (com offset e velocidade opcionais)
+OFFSET=45 RATE=0.5 BAG=g01_resultados_20261127_131300 \
+  docker compose --profile replay --profile percecao --profile foxglove up
+```
+
+## Arquitetura Interna
+
+```text
 src/va_g01/
 ├── config/
-│   └── params.yaml             # Fonte de dados imutáveis (TF + limites ROI + Open3D + carro)
+│   └── params.yaml                # Extrínsecos, ROI, ego-box, RANSAC, DBSCAN, margens
 ├── launch/
-│   └── percecao.launch.py      # Arranca o nó com os parâmetros
+│   └── perception.launch.py       # Arranque do perception_node com parâmetros
 ├── va_g01/
-│   ├── core/                   # Lógica pura (NumPy / Open3D, sem ROS)
-│   │   ├── preprocessor.py     # Transformação velodyne->base_link, ROI e downsample
-│   │   ├── ground.py           # Segmentação de estrada
-│   │   ├── obstacles.py        # Clustering DBSCAN e geração de bounding boxes 3D
-│   │   ├── curb.py             # Deteção de degrau do passeio
-│   │   └── parking.py          # Verificação de espaço livre ao lado direito do carro
-│   ├── ros_utils/              # Pontes entre tipos Python e mensagens ROS 2
-│   │   ├── tf_publisher.py     # Publica /tf_static a partir do params.yaml
-│   │   └── converters.py       # PointCloud2 <-> NumPy e criação de Marker/MarkerArray
+│   ├── core/                      # Lógica pura (NumPy / Open3D, independente de ROS)
+│   │   ├── preprocessor.py        # PointCloudPreprocessor: TF -> ego-box -> ROI -> voxel
+│   │   ├── ground.py              # GroundSegmenter: plano da estrada via RANSAC
+│   │   ├── road_boundaries.py     # RoadBoundaryDetector + fuse_obstacles_with_boundaries
+│   │   ├── obstacles.py           # ObstacleDetector: DBSCAN 2D, subdivisão, OBBs e ameaças
+│   │   └── parking.py             # ParkingSpotDetector (experimental, enable_parking=false)
+│   ├── ros_utils/                 # Ponte ROS 2
+│   │   ├── tf_publisher.py        # Publica /tf_static (base_link -> velodyne)
+│   │   └── converter.py           # PointCloud2 <-> NumPy e MarkerArray (estrada, caixas, cena)
 │   └── nodes/
-│       └── perception_node.py  # Nó ROS 2 que liga tudo (orquestrador)
-├── package.xml
-└── setup.py
+│       ├── perception_node.py     # Orquestrador ROS 2 principal
+│       └── calibration_ground.py  # Ferramenta one-shot de calibração do plano do solo
+└── test/
+    └── test_perception_core.py    # Testes unitários (pytest)
 ```
 
-## Separação de Responsabilidades (Classes)
+## Pipeline de Processamento
 
-|Ficheiro|Classe|O que faz (Entrada → Saída)|
-|--------|------|---------------------------|
-|preprocessor.py|PointCloudPreprocessor|Recebe (N, 3) em velodyne, aplica rotação/translação para base_link, corta a ROI e faz voxel|
-|downsampling.ground.py|GroundSegmenter|Recebe pontos em base_link, corre segment_plane() (Open3D) e devolve (road_pts, non_road_pts, plane_model).|
-|obstacles.py|ObstacleDetector|Recebe non_road_pts, corre cluster_dbscan() e devolve uma lista de ObstacleBox (centro, dimensões, nº de pontos).|
-|curb.py|CurbDetector|Analisa os pontos baixos perto do chão ($Z \in [0.05, 0.25]\text{ m}$) na lateral e extrai os pontos do rebordo do passeio.|
-|parking.py|ParkingSpotEvaluator|Verifica uma caixa com o tamanho do ATLASCAR2 (+ margem) à direita do carro; devolve FREE ou OCCUPIED consoante os obstáculos/passeio lá dentro.|
-|converters.py|(funções)|Converte PointCloud2 ↔ np.ndarray e transforma ObstacleBox / estado de estacionamento em MarkerArray para o Foxglove.|
-|perception_node.py|PerceptionNode|Subscreve /velodyne_points, passa a nuvem pelas classes acima em sequência e publica os tópicos (/g01/estrada, /g01/obstaculos, /g01/caixas, /g01/estacionamento).|
+| Módulo | Componente | Entrada → Saída |
+| --- | --- | --- |
+| `preprocessor.py` | `PointCloudPreprocessor` | Nuvem `(N, 3)` em `velodyne` → transformação para `base_link`, remoção da ego-box, corte ROI e voxel downsampling. |
+| `ground.py` | `GroundSegmenter` | Nuvem pré-processada → `(road_pcd, non_road_pcd, plane_model)` via Open3D RANSAC. |
+| `obstacles.py` | `ObstacleDetector` | `non_road_pcd` → lista de `ObstacleBox` (OBBs orientadas em yaw com classificação `high` / `medium` / `low`). |
+| `road_boundaries.py` | `RoadBoundaryDetector` | `non_road_pcd` + `plane_model` → `RoadBoundaries` (margens esquerda/direita, eixo central, largura e estado via polinómio + Filtro de Kalman). |
+| `road_boundaries.py` | `fuse_obstacles_with_boundaries` | `boxes` + `bounds` → reclassifica ameaças (`high` dentro da via, `low` fora) e devolve distância ao obstáculo mais próximo na faixa. |
+| `converter.py` | `scene_to_marker_array` (+ views) | Converte `boxes`, `bounds` e nuvens para `MarkerArray` (`/g01/cena_percecao`, `/g01/limites_estrada`, `/g01/caixas_obstaculos`) e `PointCloud2`. |
+| `perception_node.py` | `PerceptionNode` | Subscreve `/velodyne_points`, agrega 1 volta (`frames_per_revolution`), corre o pipeline e publica todos os tópicos `/g01/*`. |
+
+## Calibração Extrínseca (Opcional)
+
+Para recalibrar `tf_roll` e `tf_pitch` a partir de um bag em piso plano:
+```bash
+ros2 run va_g01 calibration_ground --bag /data/<pasta_do_bag> --foxglove
+```

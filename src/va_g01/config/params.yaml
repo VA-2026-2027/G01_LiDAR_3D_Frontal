@@ -1,5 +1,6 @@
 /**/perception_node:
   ros__parameters:
+    input_topic: "/velodyne_points"
     frames_per_revolution: 2
 
     # Extrínsecos calibrados: base_link -> velodyne (radianos)

@@ -1,11 +1,29 @@
+"""Nó principal de perceção LiDAR 3D do Grupo 01 (Velodyne VLP-16 / ATLASCAR2).
+
+Subscreve:
+  input_topic (/velodyne_points)  sensor_msgs/PointCloud2   nuvem bruta no referencial velodyne
+
+Publica (nomes relativos ao namespace, p. ex. /g01/...):
+  cena_percecao       visualization_msgs/MarkerArray   vista integrada: margens + obstáculos
+  estado              std_msgs/String                  estado da via e distância ao obstáculo na faixa
+  limites_estrada     visualization_msgs/MarkerArray   margens esquerda/direita e eixo central
+  caixas_obstaculos   visualization_msgs/MarkerArray   OBBs 3D dos obstáculos com nível de ameaça
+  estrada             sensor_msgs/PointCloud2          pontos segmentados como pavimento (base_link)
+  obstaculos          sensor_msgs/PointCloud2          pontos não-estrada na ROI (base_link)
+  velodyne_completo   sensor_msgs/PointCloud2          volta completa agregada (velodyne)
+  estacionamento      visualization_msgs/MarkerArray   (opcional, quando enable_parking=true)
+  /tf_static          tf2_msgs/TFMessage               transformação estática base_link -> velodyne
+"""
+
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header, String
 from visualization_msgs.msg import MarkerArray
-from rclpy.qos import DurabilityPolicy, QoSProfile
 
 from va_g01.core.ground import GroundSegmenter
 from va_g01.core.obstacles import ObstacleDetector
@@ -27,25 +45,27 @@ from va_g01.ros_utils.tf_publisher import publish_static_tf
 
 latched_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
+
 class PerceptionNode(Node):
     def __init__(self):
         super().__init__("perception_node")
 
-        # Parâmetros
+        # Parâmetros (valores por omissão alinhados com config/params.yaml)
         self.declare_parameters(
             "",
             [
-                # Geral e TF
+                # Geral e TF (base_link -> velodyne, calibrados para o ATLASCAR2)
+                ("input_topic", "/velodyne_points"),
                 ("frames_per_revolution", 2),
                 ("tf_parent_frame", "base_link"),
                 ("tf_child_frame", "velodyne"),
                 ("tf_x", 1.52),
                 ("tf_y", -0.36),
                 ("tf_z", 1.425),
-                ("tf_roll", 0.0),
-                ("tf_pitch", 0.0),
+                ("tf_roll", 0.02),
+                ("tf_pitch", 0.2),
                 ("tf_yaw", 0.0),
-                # ROI, Voxel e Ego-box
+                # ROI, Voxel e caixa de exclusão do veículo (base_link, metros)
                 ("roi_x_min", -2.0),
                 ("roi_x_max", 15.0),
                 ("roi_y_min", -8.0),
@@ -53,41 +73,34 @@ class PerceptionNode(Node):
                 ("roi_z_min", -0.6),
                 ("roi_z_max", 2.2),
                 ("voxel_size", 0.10),
-                ("ego_x_min", -1.0),
-                ("ego_x_max", 3.0),
-                ("ego_y_min", -1.0),
-                ("ego_y_max", 1.2),
-                ("ego_z_min", -0.5),
-                ("ego_z_max", 2.2),
-                # Segmentação de chão
+                ("ego_x_min", -0.65),
+                ("ego_x_max", 3.15),
+                ("ego_y_min", -0.95),
+                ("ego_y_max", 0.95),
+                ("ego_z_min", -0.35),
+                ("ego_z_max", 1.90),
+                # Segmentação de estrada (Open3D RANSAC)
                 ("ground_distance_threshold", 0.08),
                 ("ground_num_iterations", 150),
                 ("z_min", -0.7),
                 ("z_max", 0.3),
-                # Limites da estrada
+                # Limites da estrada (polinómio grau 2 + Filtro de Kalman)
                 ("boundary_x_min", 2.0),
                 ("boundary_x_max", 12.0),
                 ("boundary_max_half_width", 5.5),
-                ("boundary_coast_frames", 10),
+                ("boundary_coast_frames", 5),
                 ("boundary_default_width", 4.5),
                 ("boundary_min_width", 2.2),
                 ("boundary_max_width", 8.5),
                 ("boundary_block_x_max", 5.5),
-                # Estacionamento
-                ("enable_parking", False),
-                ("parking_slot_width", 2.0),
-                ("parking_min_length", 4.5),
-                ("parking_min_ground_points", 12),
-                ("parking_require_flank", True),
-                ("parking_confirm_frames", 2),
-                # Deteção de obstáculos (versão do colega)
+                # Deteção de obstáculos (DBSCAN 2D + OBBs)
                 ("cluster_eps", 0.55),
                 ("cluster_min_points", 6),
                 ("min_box_height", 0.20),
-                # Subdivision of large clusters (walls / dense vegetation)
+                # Subdivisão de clusters grandes (muros / vegetação densa)
                 ("subdivide_max_xy", 3.0),
                 ("subdivide_cell", 2.0),
-                # Threat classification thresholds
+                # Classificação de ameaça (geometria pura)
                 ("threat_ignore_height", 0.25),
                 ("threat_large_footprint", 8.0),
                 ("threat_large_max_xy", 4.0),
@@ -97,9 +110,16 @@ class PerceptionNode(Node):
                 ("threat_medium_dist", 20.0),
                 ("threat_medium_min_height", 0.70),
                 ("threat_min_points_reliable", 8),
-                # Longitudinal structures (rails, hedges parallel to X)
+                # Estruturas longitudinais (carris, sebes paralelas a X)
                 ("long_align_deg", 25.0),
                 ("long_min_aspect_xy", 2.5),
+                # Estacionamento (experimental, desativado por omissão)
+                ("enable_parking", False),
+                ("parking_slot_width", 2.0),
+                ("parking_min_length", 4.5),
+                ("parking_min_ground_points", 12),
+                ("parking_require_flank", True),
+                ("parking_confirm_frames", 2),
             ],
         )
 
@@ -165,24 +185,25 @@ class PerceptionNode(Node):
             block_x_max=self.p("boundary_block_x_max"),
         )
         self.obstacles = ObstacleDetector(
-            eps=self.p('cluster_eps'),
-            min_points=self.p('cluster_min_points'),
-            min_height=self.p('min_box_height'),
-            subdivide_max_xy=self.p('subdivide_max_xy'),
-            subdivide_cell=self.p('subdivide_cell'),
-            ignore_height=self.p('threat_ignore_height'),
-            large_footprint=self.p('threat_large_footprint'),
-            large_max_xy=self.p('threat_large_max_xy'),
-            high_threat_dist=self.p('threat_high_dist'),
-            high_aspect=self.p('threat_high_aspect'),
-            high_footprint=self.p('threat_high_footprint'),
-            medium_threat_dist=self.p('threat_medium_dist'),
-            medium_min_height=self.p('threat_medium_min_height'),
-            min_points_reliable=int(self.p('threat_min_points_reliable')),
-            long_align_deg=self.p('long_align_deg'),
-            long_min_aspect_xy=self.p('long_min_aspect_xy'),
+            eps=self.p("cluster_eps"),
+            min_points=self.p("cluster_min_points"),
+            min_height=self.p("min_box_height"),
+            subdivide_max_xy=self.p("subdivide_max_xy"),
+            subdivide_cell=self.p("subdivide_cell"),
+            ignore_height=self.p("threat_ignore_height"),
+            large_footprint=self.p("threat_large_footprint"),
+            large_max_xy=self.p("threat_large_max_xy"),
+            high_threat_dist=self.p("threat_high_dist"),
+            high_aspect=self.p("threat_high_aspect"),
+            high_footprint=self.p("threat_high_footprint"),
+            medium_threat_dist=self.p("threat_medium_dist"),
+            medium_min_height=self.p("threat_medium_min_height"),
+            min_points_reliable=int(self.p("threat_min_points_reliable")),
+            long_align_deg=self.p("long_align_deg"),
+            long_min_aspect_xy=self.p("long_min_aspect_xy"),
         )
-        self.enable_parking = bool(self.p('enable_parking'))
+
+        self.enable_parking = bool(self.p("enable_parking"))
         if self.enable_parking:
             self.parking = ParkingSpotDetector(
                 x_min=self.p("boundary_x_min"),
@@ -193,22 +214,34 @@ class PerceptionNode(Node):
                 require_flanking_obstacle=bool(self.p("parking_require_flank")),
                 confirm_frames=int(self.p("parking_confirm_frames")),
             )
-            self.pub_parking = self.create_publisher(MarkerArray, "estacionamento", latched_qos)
+            self.pub_parking = self.create_publisher(
+                MarkerArray, "estacionamento", latched_qos
+            )
 
         # 3. Subscrição e publicações
+        input_topic = self.p("input_topic")
         self.sub = self.create_subscription(
-            PointCloud2, "/velodyne_points", self._on_cloud, 10
+            PointCloud2, input_topic, self._on_cloud, 10
         )
         self.pub_road = self.create_publisher(PointCloud2, "estrada", latched_qos)
         self.pub_obs = self.create_publisher(PointCloud2, "obstaculos", latched_qos)
-        self.pub_boxes = self.create_publisher(MarkerArray, "caixas_obstaculos", latched_qos)
-        self.pub_full = self.create_publisher(PointCloud2, "velodyne_completo", latched_qos)
+        self.pub_boxes = self.create_publisher(
+            MarkerArray, "caixas_obstaculos", latched_qos
+        )
+        self.pub_full = self.create_publisher(
+            PointCloud2, "velodyne_completo", latched_qos
+        )
         self.pub_state = self.create_publisher(String, "estado", latched_qos)
-        self.pub_boundaries = self.create_publisher(MarkerArray, "limites_estrada", latched_qos)
-        self.pub_scene = self.create_publisher(MarkerArray, "cena_percecao", latched_qos)
+        self.pub_boundaries = self.create_publisher(
+            MarkerArray, "limites_estrada", latched_qos
+        )
+        self.pub_scene = self.create_publisher(
+            MarkerArray, "cena_percecao", latched_qos
+        )
 
         self.get_logger().info(
-            f"va_g01 perception_node pronto (frames_per_revolution={self.frames_per_rev})."
+            f"va_g01 perception_node pronto (input={input_topic}, "
+            f"frames_per_revolution={self.frames_per_rev})."
         )
 
     def p(self, name):
@@ -266,7 +299,9 @@ class PerceptionNode(Node):
             scene_to_marker_array(boxes, bounds, stamp, self.base_frame)
         )
         if self.enable_parking:
-            self.pub_parking.publish(parking_to_marker_array(spots, stamp, self.base_frame))
+            self.pub_parking.publish(
+                parking_to_marker_array(spots, stamp, self.base_frame)
+            )
 
 
 def main():
@@ -274,9 +309,13 @@ def main():
     node = PerceptionNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
